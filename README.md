@@ -1,556 +1,162 @@
 # PR Review Agent
 
-> **AI-Powered Pull Request Review Agent with Agentic Reasoning**
+Evidence-first, event-driven GitHub App for reviewing pull requests. Combines deterministic Python analysis, bounded LLM review, source-level verification, and a policy-controlled GitHub review.
 
-An intelligent, production-grade GitHub App that automatically analyzes pull requests and provides structured, actionable code review feedback powered by LLMs and static analysis.
+## Quick start: GitHub Action (recommended)
 
-[![CI Pipeline](https://github.com/your-org/pr-review-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/your-org/pr-review-agent/actions)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
+Run reviews in your own repository using **your own OpenAI or Anthropic API key**.
+No developer-hosted backend, App install, or maintainer credentials required.
 
----
+1. Add an Actions repository secret named `PR_REVIEW_LLM_KEY`.
+2. Copy [the example workflow](examples/pr-review.yml) into
+   `.github/workflows/pr-review.yml` on your default branch; choose your model.
+3. Open or update a non-draft, same-repository PR.
 
-## Table of Contents
+See the [BYOK GitHub Action guide](docs/github-action.md) for setup, cost and
+security limits. The Action never checks out or runs PR code.
 
-- [Overview](#overview)
-- [Key Features](#key-features)
-- [Architecture](#architecture)
-- [Quick Start](#quick-start)
-- [Configuration](#configuration)
-- [Usage](#usage)
-- [Development](#development)
-- [Deployment](#deployment)
-- [API Documentation](#api-documentation)
-- [Contributing](#contributing)
-- [License](#license)
+**Existing GitHub App:** Self-hosting is optional and requires an explicit
+repository-ID allowlist. Public installations should use the BYOK Action instead.
+The [App page](https://github.com/apps/pr-review-agent-007) does not supply a
+hosted BYOK service.
 
----
+## Use as an agent skill
 
-## Overview
+The standalone [PR Review Agent skill](skills/pr-review-agent/SKILL.md) brings
+read-only, evidence-first PR review to compatible coding agents without the
+GitHub App server or separate model credentials. It supports local Git snapshots,
+Python static analysis when trusted analyzers are installed, diff-only review,
+and optional consent-based public advisory lookup via Agensi.
 
-The **PR Review Agent** combines deterministic static analysis with LLM-powered intelligence and agentic reasoning to deliver high-quality, context-aware code reviews automatically. It integrates seamlessly with GitHub as a GitHub App, analyzing pull requests in real-time and posting structured feedback directly to your PRs.
+Build the portable marketplace ZIP with:
 
-### Core Philosophy
+```bash
+python scripts/package_agent_skill.py
+```
 
-1. **Deterministic First, LLM Second** - Static analysis provides ground truth; LLMs add intelligence
-2. **Schema-Enforced Outputs** - Structured, consistent review format
-3. **Agentic Reasoning** - Self-improving analysis with bounded iterations
-4. **Production-Grade** - Built for reliability, observability, and scale
-
----
-
-## Key Features
-
-### Comprehensive Analysis
-
-- **Unified diff parsing** with line-level change tracking
-- **Multi-language support** with automatic language detection
-- **Cross-file dependency analysis** to catch integration issues
-- **Heuristic risk detection** for large PRs, critical files, and security-sensitive areas
-
-### Static Analysis
-
-- **Linting** (flake8, pylint) for code quality
-- **Security scanning** (Bandit) for vulnerabilities
-- **Complexity analysis** (cyclomatic complexity, maintainability index)
-- **Test coverage integration** (optional)
-
-### AI-Powered Intelligence
-
-- **LLM-based code review** with multiple provider support (OpenAI, Anthropic, Azure)
-- **Constrained, schema-driven prompts** to prevent hallucinations
-- **Context-aware analysis** using PR metadata, commit history, and file relationships
-
-### Agentic Reasoning
-
-- **Tool-using agent** that can re-analyze ambiguous or complex changes
-- **Confidence-based refinement** before publishing reviews
-- **Bounded iterations** to prevent runaway costs
-- **Self-improving feedback loop** for better accuracy over time
-
-### Rich Review Output
-
-- **Structured findings** with severity levels, categories, and suggestions
-- **Inline comments** mapped to specific diff lines
-- **Overall risk scoring** (0-10 scale)
-- **Actionable recommendations**: Approve, Changes Requested, or Needs Attention
-
-### Production Ready
-
-- **Event-driven architecture** with webhook processing
-- **Stateless design** for horizontal scalability
-- **Comprehensive observability** (structured logging, metrics, error tracking)
-- **S3 integration** for review artifact storage
-- **Docker support** with multi-stage builds
-- **CI/CD pipeline** with automated testing and deployment
-
----
+See [agent skill setup and Agensi submission](docs/agent-skill.md) for instructions,
+limitations and the submission checklist.
 
 ## Architecture
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│                         GitHub                              │
-│                    (Webhook Events)                         │
-└───────────────────────┬─────────────────────────────────────┘
-                        │
-                        ▼
-┌─────────────────────────────────────────────────────────────┐
-│                    FastAPI Webhook Handler                  │
-│                  (Signature Verification)                   │
-└───────────────────────┬─────────────────────────────────────┘
-                        │
-                        ▼
-┌─────────────────────────────────────────────────────────────┐
-│                   Background Processor                      │
-└───────────────────────┬─────────────────────────────────────┘
-                        │
-        ┌───────────────┼───────────────┐
-        │               │               │
-        ▼               ▼               ▼
-┌──────────────┐ ┌─────────────┐ ┌────────────┐
-│ Diff Parser  │ │ Risk        │ │  GitHub    │
-│              │ │ Analyzer    │ │  Client    │
-└──────┬───────┘ └──────┬──────┘ └─────┬──────┘
-       │                │              │
-       └────────────────┼──────────────┘
-                        ▼
-┌─────────────────────────────────────────────────────────────┐
-│                   Static Analysis Engine                    │
-│         (Linting, Security, Complexity Analysis)            │
-└───────────────────────┬─────────────────────────────────────┘
-                        │
-                        ▼
-┌─────────────────────────────────────────────────────────────┐
-│                      LLM Layer                              │
-│            (Schema-Driven Prompt Generation)                │
-└───────────────────────┬─────────────────────────────────────┘
-                        │
-                        ▼
-┌─────────────────────────────────────────────────────────────┐
-│                    Agentic Reasoning                        │
-│        (Tool-Using Agent with Bounded Iterations)           │
-└───────────────────────┬─────────────────────────────────────┘
-                        │
-                        ▼
-┌─────────────────────────────────────────────────────────────┐
-│                   Review Formatter                          │
-│         (Structured Output with Inline Comments)            │
-└───────────────────────┬─────────────────────────────────────┘
-                        │
-        ┌───────────────┼───────────────┐
-        │               │               │
-        ▼               ▼               ▼
-┌──────────────┐ ┌─────────────┐ ┌────────────┐
-│   GitHub     │ │     S3      │ │  Metrics   │
-│   Review     │ │   Storage   │ │  & Logs    │
-└──────────────┘ └─────────────┘ └────────────┘
+```mermaid
+flowchart TD
+    GH[GitHub webhook] --> API[FastAPI: HMAC, validation, deduplication]
+    API --> DB[(SQLite WAL queue and review records)]
+    DB --> W[Separate bounded review worker]
+    W --> D[Commit-pinned diff and source]
+    D --> A[Ruff / Bandit / Radon + JSON diagnostics cache]
+    D --> C[AST symbol and import context + risk signals]
+    A --> M[Budgeted LLM review / targeted refinement]
+    C --> M
+    M --> V[Changed-line evidence checks + deterministic policy]
+    V --> DB
+    V --> P[Commit-anchored GitHub review and inline comments]
+    P --> R[Reconcile ambiguous writes using persisted marker]
+    DB -. optional archive .-> S[S3]
 ```
 
----
+### Implemented
 
-## Quick Start
+- Signed webhooks, bounded payloads, event validation, draft filtering, delivery and revision idempotency.
+- Durable job state, per-installation queue limits, leases, crash recovery, bounded attempts and deadlines.
+- Repository-scoped GitHub App tokens; asynchronous pooled HTTP clients, read retries and write reconciliation.
+- GitHub PR metadata and file patches; explicit limits and exact new-side line mapping. Immutable head/base content; stale PR checks before analysis and publication.
+- Ruff, Bandit, Radon complexity and maintainability analysis on Python source; baseline comparison and review of introduced diagnostics. No PR code is imported or executed.
+- Per-repository, content/config-keyed analyzer cache with bounded size and TTL.
+- AST symbol/context retrieval and lightweight risk heuristics; targeted imported-module context during refinement.
+- One Pydantic model-output contract, input-byte and persisted per-job inference budgets, optional routine-model routing, bounded refinement; invalid and ungrounded findings are suppressed.
+- Risk and evidence coverage score calculated separately; only deterministic policy can request changes or approve. Model findings alone are advisory.
+- Diff-anchored inline comments plus a summary. Publication intent persisted before POST and reconciled with a unique marker; ambiguous writes are not blindly retried.
+- Persistent review results, optional encrypted S3 archive, aggregate operational metrics, readiness/liveness, and tests with real static analyzers and mocked external APIs.
 
-### Prerequisites
+### Safety defaults and limitations
 
-- Python 3.11+
-- Docker & Docker Compose (optional but recommended)
-- GitHub App credentials
-- LLM API key (OpenAI, Anthropic, or Azure)
+- **Hosted review is disabled by default.** Self-host operators must explicitly allowlist repository IDs. Use the BYOK Action or Agensi skill for public distribution.
+- **Human review is the default.** `AUTO_APPROVE=false`. Even if enabled, incomplete, low-confidence or unsupported analysis cannot approve. High-severity, high-confidence new Bandit diagnostics may request changes; these are reproducible scanner signals, not proof of exploitability.
+- Evidence matching verifies location and source excerpts, not semantic correctness. The evidence coverage score is a heuristic, not calibrated probability.
+- Private repositories are excluded by default. Enable them only after obtaining repository-owner consent and reviewing the model provider's retention/security policy. Redaction is best-effort, not a complete DLP boundary. Use an isolated service/account for private repositories.
+- Python is the only deterministic analyzer language in this release. Unsupported, generated, binary, deleted, truncated or missing-source changes are disclosed and cannot receive automatic approval. Patches can be unavailable for large or fork PRs; the system degrades safely.
+- The worker only scans temporary source files, uses fixed analyzer arguments, strips inherited credentials from child environments and enforces timeouts. Compose applies non-root, read-only filesystem and resource limits; **this is not a dedicated network-isolated analyzer sandbox**.
+- SQLite WAL is appropriate on one host with a persistent local volume. Do not share this database over network filesystems or use independent replica disks. For multi-host scaling, migrate the job store to PostgreSQL and/or an external durable queue.
+- New revisions supersede old work when the worker verifies the live head/base. A push can still race the final API request; all reviews are explicitly anchored to the reviewed SHA.
+- If the HTTP response to a review POST is lost, the worker searches the PR for the persisted marker. An unconfirmed write ends in `publish_unknown`; investigate manually before replaying. Completed delivery records are retained to preserve idempotency. Set your own database retention and backups.
+- Base snapshots that cannot be matched to removed lines are treated as incomplete. Semantic repository-wide call-graph indexing, incremental LLM review across commits, automated trusted CI coverage-artifact ingestion, cross-language analyzers and calibrated confidence remain follow-up work. The standalone coverage parser is retained for future integration.
+- Metrics are aggregates, not a quality benchmark. LLM precision/recall and latency/cost improvements require evaluations on labeled real PRs.
 
-### 1. Clone the Repository
+## Self-host the GitHub App
+
+Python 3.11+ (CI uses 3.12):
 
 ```bash
-git clone https://github.com/your-org/pr-review-agent.git
-cd pr-review-agent
-```
-
-### 2. Set Up GitHub App
-
-Run the interactive bootstrap script:
-
-```bash
-python scripts/bootstrap_github_app.py
-```
-
-Or manually create a GitHub App:
-
-1. Go to GitHub Settings → Developer settings → GitHub Apps
-2. Create a new GitHub App with these settings:
-   - **Webhook URL**: `https://your-domain.com/api/webhooks/github`
-   - **Webhook secret**: Generate a strong secret
-   - **Permissions**:
-     - Repository: Contents (Read), Pull Requests (Read & Write)
-   - **Subscribe to events**: Pull request, Pull request review
-
-3. Generate and download the private key
-4. Install the app on your repositories
-
-### 3. Configure Environment
-
-```bash
-# Copy example environment file
-cp .env.example .env
-
-# Edit .env with your credentials
-nano .env
-```
-
-Required variables:
-
-- `GITHUB_APP_ID`
-- `GITHUB_INSTALLATION_ID`
-- `GITHUB_WEBHOOK_SECRET`
-- `GITHUB_PRIVATE_KEY_PATH`
-- `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`
-
-### 4. Run with Docker Compose
-
-```bash
-# Build and start services
-docker-compose up -d
-
-# View logs
-docker-compose logs -f app
-
-# Check health
-curl http://localhost/health
-```
-
-### 5. Run Locally (Development)
-
-```bash
-# Install dependencies
+python -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
-
-# Run the application
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+cp .env.example .env
+# Configure your own GitHub App, model credentials, and repository ID allowlist.
+uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-### 6. Configure GitHub Webhook
-
-Point your GitHub App webhook to:
-
-```
-https://your-domain.com/api/webhooks/github
-```
-
-For local development, use ngrok:
+Run the worker in another terminal with the same environment and database path:
 
 ```bash
-ngrok http 8000
-# Use the ngrok URL as your webhook URL
+python -m app.worker
 ```
 
----
+For optional S3 archiving: `pip install -r requirements-s3.txt`. Configure `S3_ENABLED=true`, a private bucket, and an IAM role or scoped credentials. Keep the SQLite database as the authoritative record.
 
-## Configuration
+### GitHub App setup
 
-### Environment Variables
+1. Set GitHub App repository permissions: **Contents: read**, **Pull requests: read/write**, **Metadata: read**.
+2. Subscribe to pull request events and set the HTTPS webhook URL to `/webhooks/github` on your gateway.
+3. Set a strong shared webhook secret and install the app on the intended repositories.
+4. Populate `GITHUB_APP_ID`, `GITHUB_PRIVATE_KEY` (PEM, literal \\n supported), `GITHUB_WEBHOOK_SECRET`, provider and model credentials. Set `SELF_HOSTED_REPOSITORY_IDS=[123456789]` to the numeric IDs of repositories you agree to fund; the default empty list disables hosted reviews.
+5. Optional configuration check: `python -m scripts.bootstrap_github_app`.
 
-See [`.env.example`](.env.example) for all available configuration options.
+Do not commit .env, PEM files or provider credentials. Revoke and rotate any secrets that have previously appeared in console output.
 
-**Key configurations:**
-
-| Variable                     | Description                             | Default  |
-| ---------------------------- | --------------------------------------- | -------- |
-| `LLM_PROVIDER`               | LLM provider (openai, anthropic, azure) | `openai` |
-| `MAX_AGENT_ITERATIONS`       | Max agentic reasoning loops             | `3`      |
-| `AGENT_CONFIDENCE_THRESHOLD` | Confidence required to publish          | `0.75`   |
-| `AUTO_APPROVE_THRESHOLD`     | Risk score for auto-approval            | `3.0`    |
-| `LOG_LEVEL`                  | Logging verbosity                       | `INFO`   |
-
-### Risk Analysis Thresholds
-
-Customize risk detection in `.env`:
+### Docker
 
 ```bash
-LARGE_PR_FILE_THRESHOLD=15
-LARGE_PR_LINES_THRESHOLD=500
-HIGH_COMPLEXITY_THRESHOLD=15
-CRITICAL_FILE_PATTERNS=auth,security,payment,database,config
+docker compose up --build -d
+docker compose logs -f worker
+curl http://localhost:8000/health/ready
 ```
 
-### Static Analysis
-
-Enable/disable specific tools:
-
-```bash
-ENABLE_FLAKE8=true
-ENABLE_PYLINT=true
-ENABLE_BANDIT=true
-ENABLE_COMPLEXITY_ANALYSIS=true
-```
-
----
-
-## 📖 Usage
-
-### Automatic Reviews
-
-Once installed, the agent automatically reviews PRs when:
-
-- A new PR is opened
-- Commits are pushed to an open PR
-- A PR is reopened
-
-### Manual Trigger
-
-Comment on a PR to trigger re-analysis:
-
-```
-@pr-review-agent review
-```
-
-### Review Output
-
-The agent posts:
-
-1. **Overall Summary** - High-level assessment with risk score
-2. **Inline Comments** - Specific issues mapped to code lines
-3. **Recommendations** - Approve, Request Changes, or Needs Attention
-
-Example review comment:
-
-```
-## PR Analysis Summary
-
-**Risk Score:** 6.5/10 (Medium-High)
-
-### Findings
-- 🔴 **Security**: Potential SQL injection in `app/db.py:42`
-- 🟡 **Code Quality**: High cyclomatic complexity in `app/utils.py:105`
-- 🟢 **Best Practice**: Good use of type hints
-
-### Recommendation
-**Changes Requested** - Address security concerns before merging.
-```
-
----
-
-## Development
-
-### Project Structure
-
-```
-pr-review-agent/
-├── app/
-│   ├── main.py                 # FastAPI entrypoint
-│   ├── config.py               # Configuration management
-│   ├── dependencies.py         # Dependency injection
-│   ├── api/                    # API routes and webhooks
-│   ├── github/                 # GitHub integration
-│   ├── analysis/               # Diff parsing and risk analysis
-│   ├── static_analysis/        # Linting, security, complexity
-│   ├── llm/                    # LLM client abstraction
-│   ├── agent/                  # Agentic reasoning engine
-│   ├── review/                 # Review formatting and output
-│   ├── storage/                # S3 and artifact storage
-│   └── observability/          # Logging and metrics
-├── scripts/
-│   ├── run_static_checks.sh    # Run all static analysis
-│   └── bootstrap_github_app.py # GitHub App setup helper
-├── docker/
-│   ├── Dockerfile
-│   └── nginx.conf
-├── tests/
-│   ├── unit/
-│   ├── integration/
-│   └── fixtures/
-├── .github/workflows/
-│   └── ci.yml                  # CI/CD pipeline
-├── docker-compose.yml
-├── requirements.txt
-├── .env.example
-└── README.md
-```
-
-### Running Tests
-
-```bash
-# Run all tests
-pytest
-
-# Run unit tests only
-pytest tests/unit/ -v
-
-# Run with coverage
-pytest --cov=app --cov-report=html
-
-# Run static checks
-bash scripts/run_static_checks.sh
-```
-
-### Code Quality
-
-```bash
-# Format code
-black app/ --line-length 120
-isort app/ --profile black
-
-# Type checking
-mypy app/ --ignore-missing-imports
-
-# Linting
-flake8 app/ --max-line-length=120
-pylint app/ --max-line-length=120
-```
-
-### Local Development Workflow
-
-1. **Create a feature branch**
-
-   ```bash
-   git checkout -b feature/your-feature
-   ```
-
-2. **Make changes and test**
-
-   ```bash
-   pytest
-   bash scripts/run_static_checks.sh
-   ```
-
-3. **Commit with conventional commits**
-
-   ```bash
-   git commit -m "feat: add new feature"
-   ```
-
-4. **Push and create PR**
-   ```bash
-   git push origin feature/your-feature
-   ```
-
----
-
-## Deployment
-
-### Docker Deployment
-
-```bash
-# Build image
-docker build -f docker/Dockerfile -t pr-review-agent:latest .
-
-# Run container
-docker run -d \
-  --name pr-review-agent \
-  -p 8000:8000 \
-  --env-file .env \
-  pr-review-agent:latest
-```
-
-### Docker Compose (Production)
-
-```bash
-# Deploy all services
-docker-compose -f docker-compose.yml up -d
-
-# Scale application
-docker-compose up -d --scale app=3
-```
-
-### Kubernetes (Advanced)
-
-Example deployment manifests in `k8s/` (coming soon).
-
-### Environment-Specific Configuration
-
-**Development:**
-
-```bash
-DEBUG=true
-LOG_LEVEL=DEBUG
-MOCK_LLM_RESPONSES=true
-```
-
-**Production:**
-
-```bash
-DEBUG=false
-LOG_LEVEL=INFO
-WORKERS=4
-VERIFY_WEBHOOK_SIGNATURE=true
-ENABLE_S3_STORAGE=true
-```
-
----
-
-## API Documentation
+Compose binds the gateway to loopback. Put your own HTTPS reverse proxy in front of it, forwarding only the webhook route publicly; keep health/metrics internal. The persistent named volume is mounted by both gateway and worker. Remove the old Redis/Nginx services from earlier deployments if unused. Never run `docker compose down -v` unless you intend to erase review history.
 
 ### Endpoints
 
-| Endpoint               | Method | Description            |
-| ---------------------- | ------ | ---------------------- |
-| `/health`              | GET    | Health check           |
-| `/ready`               | GET    | Readiness check        |
-| `/api/webhooks/github` | POST   | GitHub webhook handler |
-| `/metrics`             | GET    | Prometheus metrics     |
+| Endpoint | Purpose |
+|---|---|
+| POST /webhooks/github | HMAC-verified GitHub event; returns 202 after durable queue insertion |
+| GET /health/live | Process liveness |
+| GET /health/ready | HTTP 503 unless configuration, database and worker heartbeat are ready |
+| GET /health/metrics | Aggregate job counts, completed-review wall-time percentiles, provider-reported token use and reserved inference calls |
 
-### Webhook Events
+## Development and verification
 
-The agent listens for:
-
-- `pull_request.opened`
-- `pull_request.synchronize`
-- `pull_request.reopened`
-
-### API Response Format
-
-```json
-{
-  "status": "processing",
-  "pr_number": 123,
-  "repository": "owner/repo",
-  "message": "Review queued for processing"
-}
+```bash
+pip install -r requirements-dev.txt
+python -m pytest -q --cov=app --cov-report=term-missing
+bash scripts/run_static_checks.sh
+pip-audit -r requirements-s3.txt
 ```
 
----
+The regression suite covers webhook replay, queue persistence and leasing, inference budgets across crash recovery, exact line anchoring, invalid LLM JSON, real Python analyzers, stale revisions, policy and ambiguous publication. It does not require live GitHub or paid model credentials.
 
-## Contributing
+CI validates formatting, lint, Bandit, dependency audit, regression tests, and a Docker image smoke test. No dummy successful test jobs or suppressed gate failures.
 
-We welcome contributions! Please see our [Contributing Guide](CONTRIBUTING.md) for details.
+## Evaluation roadmap
 
-### Development Setup
-
-1. Fork the repository
-2. Clone your fork
-3. Create a feature branch
-4. Make your changes
-5. Run tests and static checks
-6. Submit a pull request
-
-### Code Standards
-
-- Follow PEP 8 style guide
-- Write tests for new features
-- Maintain >80% code coverage
-- Use type hints
-- Document public APIs
-
----
+Use a labeled collection of historical PRs (with permission) and evaluate four variants: analyzer-only, LLM-only, hybrid, and hybrid with verification/refinement. Track finding-level precision/recall/F1, false approvals, unsupported evidence, p50/p95/p99 latency, token/cost per review, event-to-review success rate, and accepted suggestions. No benchmark improvement is claimed until measured against the same labeled dataset and model configuration.
 
 ## License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+MIT — Harshit Singh
 
----
+### Previous implementation demo
 
-## Acknowledgments
+![Prior GitHub review demo](docs/images/pr-review.png)
 
-- Built with [FastAPI](https://fastapi.tiangolo.com/)
-- Static analysis powered by [Bandit](https://github.com/PyCQA/bandit), [Flake8](https://flake8.pycqa.org/), and [Pylint](https://pylint.org/)
-- LLM integration via [OpenAI](https://openai.com/) and [Anthropic](https://anthropic.com/)
-
----
-
-## Support
-
-- **Issues**: [GitHub Issues](https://github.com/your-org/pr-review-agent/issues)
-- **Discussions**: [GitHub Discussions](https://github.com/your-org/pr-review-agent/discussions)
-- **Email**: support@your-org.com
-
----
-
-**Made with ❤️ by the PR Review Agent Team**
+The screenshot illustrates the earlier version; the new review format is verified by regression tests rather than live deployment.

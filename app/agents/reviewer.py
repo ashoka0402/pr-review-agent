@@ -1,412 +1,313 @@
-"""
-Main PR review agent orchestrator.
+"""Evidence-first review orchestration with bounded refinement."""
 
-Coordinates the entire review process: fetching diffs, running static analysis,
-invoking the LLM, evaluating confidence, and optionally refining the review.
-"""
+import asyncio
+from dataclasses import asdict
 
-import logging
-from typing import Dict, Any, Optional, List
-import json
-
-from app.config import Settings
-from app.github.client import GitHubClient
-from app.llm.model import LLMClient
-from app.llm.prompts import (
-    SYSTEM_PROMPT,
-    build_review_prompt,
-    build_refinement_prompt,
-)
-from app.llm.schemas import CodeReview, ReviewRecommendation, Finding, InlineComment
-from app.agents.tools import ToolRegistry, ToolType
-from app.agents.confidence import ConfidenceEvaluator, ConfidenceFactors
-
-logger = logging.getLogger(__name__)
+from app.agents.confidence import ConfidenceEvaluator
+from app.agents.tools import ToolRegistry
+from app.analysis.redaction import redact
+from app.llm.model import LLMError, Usage
+from app.llm.prompts import SYSTEM_PROMPT, build_refinement_prompt, build_review_prompt
+from app.llm.schemas import Category, CodeReview, Finding, Severity
+from app.review.publisher import ReviewPublisher
+from app.review.scorer import calculate_risk_score, decide
 
 
-class ReviewContext:
-    """Container for review context and intermediate results."""
-    
-    def __init__(
-        self,
-        owner: str,
-        repo: str,
-        pr_number: int,
-        pr_info: Dict[str, Any],
-        installation_id: int,
-    ):
-        self.owner = owner
-        self.repo = repo
-        self.pr_number = pr_number
-        self.pr_info = pr_info
-        self.installation_id = installation_id
-        
-        # Intermediate results
-        self.diff_info: Optional[Dict] = None
-        self.static_analysis: Optional[Dict] = None
-        self.risk_signals: Optional[Dict] = None
-        self.file_context: Optional[Dict[str, str]] = None
-        
-        # Review results
-        self.review: Optional[CodeReview] = None
-        self.confidence_evaluation: Optional[Dict] = None
-        self.iterations: int = 0
+class PrivateRepositoryDisabled(Exception):
+    pass
+
+
+def checked_evidence(finding, diff, sources):
+    for file in diff.file_changes:
+        if file.filename != finding.file_path or not file.complete:
+            continue
+        expected = file.added_lines.get(finding.line_number)
+        if expected is None:
+            return False
+        source = sources.get(file.filename)
+        lines = source.splitlines() if source is not None else []
+        if finding.line_number > len(lines) or lines[finding.line_number - 1] != expected:
+            return False
+        return bool(finding.evidence.strip()) and finding.evidence.strip() in expected.strip()
+    return False
+
+
+def sanitize_finding(f):
+    return f.model_copy(
+        update={k: redact(getattr(f, k)) for k in ("title", "description", "suggestion", "evidence")}
+    )
+
+
+def scanner_findings(diff, heads, bases, analysis):
+    findings, blockers = [], []
+    for file in diff.file_changes:
+        if file.filename not in analysis or not file.complete:
+            continue
+        path = file.filename
+        head_results, base_results = analysis[path]
+        lines = heads[path].splitlines()
+        base_lines = bases.get(path, "").splitlines()
+        if file.status != "added" and any(
+            n > len(base_lines) or base_lines[n - 1] != val for n, val in file.removed_lines.items()
+        ):
+            continue
+        for name, result in head_results.items():
+            if result.status != "ok":
+                continue
+            old = base_results.get(name)
+            if file.status != "added" and (not old or old.status != "ok"):
+                continue
+            old_diagnostics = old.diagnostics if old else []
+            for issue in result.diagnostics:
+                # Only report introduced diagnostics, not relocated unchanged warnings.
+                if issue.line not in file.added_lines or issue.line > len(lines):
+                    continue
+                line = lines[issue.line - 1]
+                if line != file.added_lines[issue.line] or not line.strip():
+                    continue
+                preexisting = any(
+                    x.rule == issue.rule
+                    and (
+                        (issue.symbol and x.symbol == issue.symbol and x.value >= issue.value)
+                        or (
+                            not issue.symbol
+                            and x.message == issue.message
+                            and 1 <= x.line <= len(base_lines)
+                            and base_lines[x.line - 1].strip() == line.strip()
+                        )
+                    )
+                    for x in old_diagnostics
+                )
+                if preexisting:
+                    continue
+                f = Finding(
+                    category=Category.SECURITY if issue.tool == "bandit" else Category.CODE_QUALITY,
+                    severity=Severity(issue.severity),
+                    title=f"{issue.tool}: {issue.rule}",
+                    description=issue.message,
+                    suggestion="Inspect the cited change and resolve the analyzer finding.",
+                    file_path=path,
+                    line_number=issue.line,
+                    evidence=line.strip()[:500],
+                    confidence=0.9,
+                )
+                findings.append(sanitize_finding(f))
+                # Static findings are reproducible signals, not infallible vulnerabilities.
+                # Only high severity Bandit results can request changes under the policy.
+                if issue.tool == "bandit" and issue.severity == "high" and issue.confidence == "HIGH":
+                    blockers.append(f)
+    return findings, blockers
+
+
+def deduplicate(findings):
+    unique = {}
+    for f in findings:
+        # One finding per category and line; prefer deterministic evidence (first).
+        unique.setdefault((f.file_path, f.line_number, f.category), f)
+    return list(unique.values())[:50]
 
 
 class PRReviewer:
-    """
-    Main PR review agent.
-    
-    Orchestrates the review process through multiple iterations if needed,
-    combining static analysis with LLM-based review.
-    """
-    
-    def __init__(
-        self,
-        settings: Settings,
-        github_client: GitHubClient,
-        llm_client: LLMClient,
-    ):
-        """
-        Initialize PR reviewer.
-        
-        Args:
-            settings: Application settings
-            github_client: GitHub API client
-            llm_client: LLM client for review generation
-        """
+    def __init__(self, settings, github_client, llm_client, store=None):
         self.settings = settings
-        self.github_client = github_client
+        self.tools = ToolRegistry(settings, github_client, store)
         self.llm_client = llm_client
-        self.tools = ToolRegistry(github_client)
-        self.confidence_evaluator = ConfidenceEvaluator(
-            confidence_threshold=settings.AGENT_CONFIDENCE_THRESHOLD
-        )
-    
-    async def review_pr(
-        self,
-        owner: str,
-        repo: str,
-        pr_number: int,
-        pr_info: Dict[str, Any],
-        installation_id: int,
-    ) -> Dict[str, Any]:
-        """
-        Execute complete PR review.
-        
-        This is the main entry point that orchestrates the entire review process.
-        
-        Args:
-            owner: Repository owner
-            repo: Repository name
-            pr_number: PR number
-            pr_info: PR metadata (title, description, author, etc.)
-        
-        Returns:
-            Complete review result with recommendation and confidence
-        """
-        logger.info(f"Starting review for {owner}/{repo}#{pr_number}")
-        
-        # Initialize context
-        context = ReviewContext(owner, repo, pr_number, pr_info, installation_id)
+        self.confidence_evaluator = ConfidenceEvaluator()
+        self.publisher = ReviewPublisher(github_client, self.tools.diff_fetcher)
 
-        
-        try:
-            # Step 1: Fetch and analyze PR
-            await self._fetch_pr_data(context)
-            
-            # Step 2: Run static analysis
-            await self._run_static_analysis(context)
-            
-            # Step 3: Generate initial review
-            await self._generate_review(context)
-            
-            # Step 4: Evaluate confidence
-            await self._evaluate_confidence(context)
-            
-            # Step 5: Refine if needed and iterations available
-            await self._refine_if_needed(context)
-            
-            # Step 6: Finalize recommendation
-            # Step 6: Finalize recommendation
-            final_result = self._finalize_review(context)
-
-            logger.info(
-                f"Review complete: {final_result['recommendation']} "
-                f"(confidence: {final_result['confidence']:.2f}, "
-                f"iterations: {context.iterations})"
-            )
-
-            
-            await self._publish_review(context, final_result)
-
-            return final_result
-
-            
-        except Exception as e:
-            logger.error(f"Review failed: {e}", exc_info=True)
-            raise
-    
-    async def _fetch_pr_data(self, context: ReviewContext) -> None:
-        """Fetch PR data from GitHub."""
-        try:
-            logger.info("Fetching PR data...")
-            
-            diff_result = await self.tools.execute_tool(
-                ToolType.DIFF_FETCH,
-                owner=context.owner,
-                repo=context.repo,
-                pr_number=context.pr_number,
-                installation_id=context.installation_id,
-            )
-            
-            if not diff_result.success:
-                raise Exception(f"Diff fetch failed: {diff_result.error}")
-            
-            # Store diff info - it's a PRDiff object, not a dict
-            context.diff_info = diff_result.data
-            logger.info(
-                "Diff info stored",
-                extra={"diff_object_type": type(context.diff_info).__name__}
-            )
-            
-        except Exception as e:
-            logger.error(f"Failed to fetch PR data: {e}", exc_info=True)
-            raise
-    
-    async def _run_static_analysis(self, context: ReviewContext) -> None:
-        """Run static analysis tools on changed files."""
-        logger.info("Running static analysis...")
-        
-        # Get file contents for analysis
-        # For now, we'll extract from the diff
-        # In a full implementation, we'd fetch actual file contents
-        file_contents = self._extract_file_contents_from_diff(context.diff_info)
-        
-        if not file_contents:
-            logger.warning("No file contents available for static analysis")
-            context.static_analysis = {}
-            return
-        
-        # Run all static analysis tools
-        context.static_analysis = await self.tools.execute_static_analysis(
-            file_contents
-        )
-        
-        total_issues = sum(
-            len(results.get("issues", []))
-            for results in context.static_analysis.values()
-        )
-        logger.info(f"Static analysis complete: {total_issues} issues found")
-    
-    async def _generate_review(self, context: ReviewContext) -> None:
-        """Generate LLM-based review."""
-        logger.info(f"Generating review (iteration {context.iterations + 1})...")
-        
-        try:
-            # Access PRDiff attributes correctly
-            diff_content = getattr(context.diff_info, 'unified_diff', '') or getattr(context.diff_info, 'raw_diff', '')
-            
-            user_prompt = build_review_prompt(
-                pr_title=context.pr_info.get("title", ""),
-                pr_description=context.pr_info.get("description", ""),
-                diff_content=diff_content,
-                static_analysis_results=context.static_analysis,
-                risk_signals=context.risk_signals,
-                file_context=context.file_context,
-            )
-            
-            # Call LLM - it returns a CodeReview object directly
-            context.review = await self.llm_client.generate_review(
-                system_prompt=SYSTEM_PROMPT,
-                user_prompt=user_prompt,
-            )
-            
-            logger.info(
-                "Review generated successfully",
-                extra={
-                    "risk_score": context.review.risk_score,
-                    "recommendation": context.review.recommendation.value,
-                    "findings_count": len(context.review.findings),
-                }
-            )
-            
-        except Exception as e:
-            logger.error(f"Review generation failed: {e}", exc_info=True)
-            raise
-    
-    async def _evaluate_confidence(self, context: ReviewContext) -> None:
-        """Evaluate confidence in the generated review."""
-        logger.info("Evaluating confidence...")
-        
-        eval_context = {
-            "pr_info": context.pr_info,
-            "diff_info": context.diff_info,
-            "static_analysis": context.static_analysis,
-            "file_context": context.file_context,
+    def _prompt_payload(self, diff, heads, static, context):
+        # Budget each complete file patch rather than silently chopping a hunk.
+        budget = self.settings.LLM_MAX_INPUT_BYTES - len(SYSTEM_PROMPT.encode()) - 4096
+        payload = {
+            "title": redact(diff.title)[:400],
+            "description": redact(diff.description)[:1500],
+            "patches": [],
+            "static_findings": [f.model_dump(mode="json") for f in static[:30]],
+            "risk_signals": [redact(x) for x in context["risk_signals"]],
         }
-        
-        context.confidence_evaluation = self.confidence_evaluator.evaluate(
-            context.review,
-            eval_context,
+        # Prioritize critical files, then paths deterministically.
+        priority = sorted(
+            diff.file_changes,
+            key=lambda f: (not any(f.filename in x for x in context["risk_signals"]), f.filename),
         )
-        
-        logger.info(
-            f"Confidence: {context.confidence_evaluation.overall_score:.2f}, "
-            f"level: {context.confidence_evaluation.level}"
-        )
-        
-    async def _publish_review(self, context: ReviewContext, result: Dict[str, Any]) -> None:
-        """Publish review to GitHub."""
-        logger.info("Publishing review to GitHub...")
-        try:
-            # Validate review exists
-            if not context.review:
-                logger.error("No review generated to publish")
-                return
-            
-            if not context.diff_info:
-                logger.error("No diff info available for publishing")
-                return
-            
-            # Extract commit SHA from PRDiff object (not dict)
-            # Assuming PRDiff has 'head_sha' attribute
-            commit_id = getattr(context.diff_info, 'head_sha', None) or getattr(context.diff_info, 'sha', None)
-            if not commit_id:
-                logger.error(
-                    "Missing commit SHA in diff_info",
-                    extra={"diff_info_attrs": dir(context.diff_info)}
+        selected = set()
+        # Add relevant changed-file symbol signatures within the same budget.
+        payload["symbols"] = {}
+        for f in priority:
+            if not f.patch or not f.complete:
+                continue
+            item = {"path": f.filename, "patch": redact(f.patch)}
+            payload["patches"].append(item)
+            if len(build_review_prompt(payload).encode()) > budget:
+                payload["patches"].pop()
+            else:
+                selected.add(f.filename)
+                if f.filename in context["symbols"]:
+                    payload["symbols"][f.filename] = context["symbols"][f.filename]
+                    if len(build_review_prompt(payload).encode()) > budget:
+                        payload["symbols"].pop(f.filename)
+        return payload, selected, budget
+
+    async def review_pr(self, job):
+        auth = {"installation_id": job.installation_id, "repository_id": job.repository_id}
+        args = (job.owner, job.repo, job.pr_number)
+        diff = await self.tools.diff_fetcher.fetch_pr_diff(*args, job.head_sha, job.base_sha, **auth)
+        if diff.private and not self.settings.ALLOW_PRIVATE_REPOSITORIES:
+            raise PrivateRepositoryDisabled()
+        heads, bases = await self.tools.fetch_changed(job.owner, job.repo, diff, **auth)
+        analysis = await self.tools.static_analysis(heads, bases, job.repository_id)
+        static, blockers = scanner_findings(diff, heads, bases, analysis)
+        context = self.tools.context(diff, heads)
+        payload, selected, budget = self._prompt_payload(diff, heads, static, context)
+        omissions = list(diff.omissions)
+        omitted = {f.filename for f in diff.file_changes if f.patch} - selected
+        omissions.extend(f"Outside inference budget: {p}" for p in sorted(omitted))
+        for f in diff.file_changes:
+            if f.status == "removed":
+                omissions.append(f"Removed file requires human review: {f.filename}")
+            if f.filename in heads:
+                lines = heads[f.filename].splitlines()
+                if any(n > len(lines) or lines[n - 1] != value for n, value in f.added_lines.items()):
+                    omissions.append(f"Head patch did not match source: {f.filename}")
+            if f.filename in bases:
+                lines = bases[f.filename].splitlines()
+                if any(n > len(lines) or lines[n - 1] != value for n, value in f.removed_lines.items()):
+                    omissions.append(f"Base patch did not match source: {f.filename}")
+            if f.status != "removed" and f.patch and f.filename not in heads:
+                omissions.append(f"Head source unavailable: {f.filename}")
+            if f.status not in {"added", "removed"} and f.patch and f.filename not in bases:
+                omissions.append(f"Base source unavailable: {f.filename}")
+            if f.status != "removed" and f.patch and not f.filename.endswith(".py"):
+                omissions.append(f"No deterministic language analyzer: {f.filename}")
+        expected = ok = 0
+        for path, (current, old) in analysis.items():
+            for name, outcome in current.items():
+                expected += 1
+                base_ok = path not in bases or (name in old and old[name].status == "ok")
+                if outcome.status == "ok" and base_ok:
+                    ok += 1
+                else:
+                    omissions.append(
+                        f"{name} {outcome.status if outcome.status != 'ok' else 'base unavailable'}: {path}"
+                    )
+
+        usage = Usage()
+        if self.tools.store:
+
+            async def reserve(estimated, output):
+                return await asyncio.to_thread(
+                    self.tools.store.reserve_inference, job, estimated, output, self.settings
                 )
-                return
-            
-            # Convert review to markdown
-            review_body = context.review.to_markdown() if hasattr(context.review, 'to_markdown') else str(context.review)
-            
-            # Determine review event from recommendation
-            recommendation = result.get("recommendation")
-            if not recommendation:
-                logger.error("No recommendation in result")
-                return
-            
-            event = recommendation.value if hasattr(recommendation, 'value') else str(recommendation)
-            
-            logger.info(
-                f"Posting review with event: {event}",
-                extra={
-                    "pr": f"{context.owner}/{context.repo}#{context.pr_number}",
-                    "commit_id": commit_id,
-                }
-            )
-            
-            # Create review on GitHub
-            response = self.github_client.create_review(
-                owner=context.owner,
-                repo=context.repo,
-                pr_number=context.pr_number,
-                commit_id=commit_id,
-                body=review_body,
-                event=event,
-                installation_id=context.installation_id,
-            )
-            
-            logger.info(
-                "Review successfully published to GitHub",
-                extra={
-                    "pr": f"{context.owner}/{context.repo}#{context.pr_number}",
-                    "review_id": response.get("id"),
-                    "recommendation": event,
-                }
-            )
-            
-        except Exception as e:
-            logger.error(
-                f"Failed to publish review: {e}",
-                exc_info=True,
-                extra={
-                    "pr": f"{context.owner}/{context.repo}#{context.pr_number}",
-                }
-            )
-            raise
-    
-    async def _refine_if_needed(self, context: ReviewContext) -> None:
-        """Refine review if confidence is low and iterations remain."""
-        
-        if context.iterations >= self.settings.AGENT_MAX_ITERATIONS:
-            logger.info("Max iterations reached, skipping refinement")
-            return
-        
-        confidence = context.confidence_evaluation.overall_score
-        if confidence >= self.settings.AGENT_CONFIDENCE_THRESHOLD:
-            logger.info("Confidence threshold met, skipping refinement")
-            return
-        
-        logger.info(f"Low confidence ({confidence:.2f}), attempting refinement...")
-        
-        # For now, skip refinement - simplified version
-        # In full implementation, would improve uncertain areas
-        logger.info("Refinement skipped in Phase 1")
-    
-    def _generate_refinement_feedback(
-        self,
-        context: ReviewContext,
-        uncertain_areas: List[str],
-    ) -> str:
-        """Generate feedback for refinement."""
-        feedback_parts = [
-            "Please refine your review focusing on the following areas:",
-        ]
-        
-        for area in uncertain_areas:
-            feedback_parts.append(f"- {area}")
-        
-        return "\n".join(feedback_parts)
-    
-    
 
-    
-    def _finalize_review(self, context: ReviewContext) -> Dict[str, Any]:
-        """Finalize and package the review result."""
-        
-        # Ensure recommendation aligns with review
-        recommendation = context.review.recommendation
-        
-        return {
-            "review": context.review,
-            "recommendation": recommendation,
-            "confidence": context.confidence_evaluation.overall_score,
-            "confidence_level": context.confidence_evaluation.level,
-            "iterations": context.iterations,
-            "static_analysis_summary": self._summarize_static_analysis(
-                context.static_analysis
-            ),
-            "risk_signals": context.risk_signals,
+            async def record(input_tokens, output_tokens):
+                await asyncio.to_thread(
+                    self.tools.store.record_inference_usage, job, input_tokens, output_tokens
+                )
+
+            usage.reserve_callback = reserve
+            usage.usage_callback = record
+        findings = list(static)
+        uncertain, rejected, model_ok, model_accepted = [], 0, False, 0
+        routine = not context["risk_signals"] and not static and diff.size_category == "small"
+        review = None
+        if selected:
+            await self.tools.diff_fetcher.current(*args, job.head_sha, job.base_sha, **auth)
+            try:
+                review = await self.llm_client.generate_review(
+                    SYSTEM_PROMPT, build_review_prompt(payload), usage, routine=routine
+                )
+            except LLMError:
+                omissions.append("Initial model review unavailable or invalid")
+        if review:
+            model_ok = True
+            uncertain = [redact(x)[:300] for x in review.uncertain_areas]
+            valid = [
+                f for f in review.findings if f.file_path in selected and checked_evidence(f, diff, heads)
+            ]
+            rejected = len(review.findings) - len(valid)
+            model_accepted = len(valid)
+            # Evidence verifies location/excerpt, not semantic correctness.
+            findings += [sanitize_finding(f) for f in valid]
+            for _ in range(self.settings.AGENT_MAX_ITERATIONS):
+                provisional = self.confidence_evaluator.evaluate(
+                    files_total=diff.files_changed,
+                    files_reviewed=len(selected),
+                    tools_expected=expected,
+                    tools_ok=ok,
+                    valid_findings=model_accepted,
+                    rejected_findings=rejected,
+                    unresolved=uncertain,
+                    model_ok=True,
+                )
+                if (
+                    not uncertain
+                    and not rejected
+                    and provisional.overall_score >= self.settings.AGENT_CONFIDENCE_THRESHOLD
+                ):
+                    break
+                await self.tools.diff_fetcher.current(*args, job.head_sha, job.base_sha, **auth)
+                related = await self.tools.related_context(job.owner, job.repo, diff, heads, **auth)
+                # Missing analyzer coverage cannot be fixed by repeating the same prompt.
+                if not related and not uncertain and not rejected:
+                    break
+                refinement = {**payload, "related_context": {}}
+                for p, source in related.items():
+                    refinement["related_context"][p] = redact(source)[:2500]
+                    if len(build_refinement_prompt(refinement, uncertain).encode()) > budget:
+                        refinement["related_context"].pop(p)
+                try:
+                    improved = await self.llm_client.generate_review(
+                        SYSTEM_PROMPT,
+                        build_refinement_prompt(refinement, uncertain or ["Recheck unsupported findings"]),
+                        usage,
+                    )
+                except LLMError:
+                    omissions.append("Refinement incomplete or inference budget exhausted")
+                    break
+                new_valid = [
+                    f
+                    for f in improved.findings
+                    if f.file_path in selected and checked_evidence(f, diff, heads)
+                ]
+                new_rejected = len(improved.findings) - len(new_valid)
+                new_uncertain = [redact(x)[:300] for x in improved.uncertain_areas]
+                if (new_rejected + len(new_uncertain)) <= (rejected + len(uncertain)):
+                    findings = deduplicate(findings + [sanitize_finding(f) for f in new_valid])
+                    rejected, model_accepted, uncertain = new_rejected, len(new_valid), new_uncertain
+                else:
+                    break
+        if rejected:
+            omissions.append(f"Suppressed {rejected} unsupported model findings")
+        findings = deduplicate(findings)
+        complete = bool(
+            diff.complete and not omissions and not uncertain and model_ok and expected and expected == ok
+        )
+        confidence = self.confidence_evaluator.evaluate(
+            files_total=diff.files_changed,
+            files_reviewed=len(selected),
+            tools_expected=expected,
+            tools_ok=ok,
+            valid_findings=model_accepted,
+            rejected_findings=rejected,
+            unresolved=uncertain,
+            model_ok=model_ok,
+        )
+        decision = decide(self.settings, findings, blockers, complete, confidence.overall_score, diff.draft)
+        code_review = CodeReview(
+            summary=f"Reviewed {len(selected)} of {diff.files_changed} changed files; {len(findings)} evidence-located findings. Model findings remain advisory.",
+            findings=findings,
+            uncertain_areas=uncertain,
+            risk_score=calculate_risk_score(findings, context["risk_signals"], complete),
+            recommendation=decision,
+        )
+        result = {
+            "review": code_review.model_dump(mode="json"),
+            "confidence": confidence.overall_score,
+            "coverage": f"{len(selected)}/{diff.files_changed} files; {ok}/{expected} analyzer checks",
+            "complete": complete,
+            "omissions": [redact(x) for x in omissions],
+            "usage": asdict(usage),
+            "iterations": max(0, usage.calls - 1),
+            "risk_signals": [redact(x) for x in context["risk_signals"]],
         }
-    
-    def _summarize_static_analysis(
-        self,
-        static_analysis: Optional[Dict],
-    ) -> Dict[str, int]:
-        """Summarize static analysis results."""
-        if not static_analysis:
-            return {}
-        
-        summary = {}
-        for tool, results in static_analysis.items():
-            if isinstance(results, dict) and "issues" in results:
-                summary[tool] = len(results["issues"])
-        
-        return summary
-    
-    def _extract_file_contents_from_diff(
-        self,
-        diff_info: Dict,
-    ) -> Dict[str, str]:
-        """
-        Extract file contents from diff for static analysis.
-        
-        Note: This is a simplified version. In production, we'd fetch
-        actual file contents from the PR head ref.
-        """
-        # For now, return empty dict
-        # Full implementation would use FileFetchTool
-        return {}
+        return result, code_review, diff

@@ -1,0 +1,29 @@
+# Copy to .github/workflows/pr-review.yml in YOUR repository.
+# Never add checkout/build/test steps for the pull request's code to this job.
+name: PR Review Agent (BYOK)
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+permissions:
+  contents: read
+  pull-requests: write
+concurrency:
+  group: pr-review-byok-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  review:
+    # No paid auto-reviews for outside forks or draft PRs.
+    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Review pull request
+        # Pin a reviewed full commit SHA for production instead of main.
+        uses: ashoka0402/pr-review-agent@main
+        with:
+          llm-provider: anthropic
+          llm-model: claude-sonnet-4-20250514
+          llm-api-key: ${{ secrets.PR_REVIEW_LLM_KEY }}
+          github-token: ${{ github.token }}
+          max-model-calls: "1"
+          allow-private: "false"
