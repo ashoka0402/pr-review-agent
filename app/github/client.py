@@ -1,378 +1,132 @@
-"""
-GitHub API client wrapper.
+"""GitHub REST client. Retries reads only; never blindly retries writes."""
 
-Provides a clean interface for interacting with GitHub API,
-with automatic authentication and error handling.
-"""
+import asyncio
+import base64
+from urllib.parse import quote
 
-import logging
-from typing import Dict, List, Any, Optional
-import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
+import httpx
 
 from app.github.auth import GitHubAppAuth
 
-logger = logging.getLogger(__name__)
+
+class GitHubError(Exception):
+    def __init__(self, status: int | None = None):
+        self.status = status
+        super().__init__("GitHub request failed")
+
+    @property
+    def transient(self):
+        return self.status is None or self.status in (408, 429, 500, 502, 503, 504)
 
 
 class GitHubClient:
-    """
-    GitHub API client with automatic authentication.
-    
-    Handles:
-    - Installation token authentication
-    - API requests with retry logic
-    - Error handling and logging
-    """
-    
-    def __init__(
-        self,
-        auth: GitHubAppAuth,
-        api_url: str = "https://api.github.com",
-        timeout: int = 30,
-    ):
-        """
-        Initialize GitHub API client.
-        
-        Args:
-            auth: GitHub App authentication instance
-            api_url: GitHub API base URL
-            timeout: Request timeout in seconds
-        """
+    def __init__(self, auth: GitHubAppAuth, client: httpx.AsyncClient, api_url="https://api.github.com"):
         self.auth = auth
+        self.client = client
         self.api_url = api_url.rstrip("/")
-        self.timeout = timeout
-        
-        # Configure session with retry logic
-        self.session = requests.Session()
-        
-        retry_strategy = Retry(
-            total=3,
-            backoff_factor=1,
-            status_forcelist=[429, 500, 502, 503, 504],
-            allowed_methods=["GET", "POST", "PATCH", "PUT"],
-        )
-        
-        adapter = HTTPAdapter(max_retries=retry_strategy)
-        self.session.mount("http://", adapter)
-        self.session.mount("https://", adapter)
-    
-    def _get_headers(self, installation_id: int) -> Dict[str, str]:
-        """
-        Get request headers with installation token.
-        
-        Args:
-            installation_id: GitHub App installation ID
-        
-        Returns:
-            Dict[str, str]: Request headers
-        """
-        token = self.auth.get_installation_token(
-            installation_id=installation_id,
-            api_url=self.api_url,
-        )
-        
-        return {
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.github.v3+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-        }
-    
-    def get_pull_request(
-        self,
-        owner: str,
-        repo: str,
-        pr_number: int,
-        installation_id: int,
-    ) -> Dict[str, Any]:
-        """
-        Get pull request details.
-        
-        Args:
-            owner: Repository owner
-            repo: Repository name
-            pr_number: Pull request number
-            installation_id: GitHub App installation ID
-        
-        Returns:
-            Dict: Pull request data
-        """
-        url = f"{self.api_url}/repos/{owner}/{repo}/pulls/{pr_number}"
-        headers = self._get_headers(installation_id)
-        
-        response = self.session.get(url, headers=headers, timeout=self.timeout)
-        response.raise_for_status()
-        
-        return response.json()
-    
-    def get_pull_request_files(
-        self,
-        owner: str,
-        repo: str,
-        pr_number: int,
-        installation_id: int,
-    ) -> List[Dict[str, Any]]:
-        """
-        Get list of files changed in a pull request.
-        
-        Args:
-            owner: Repository owner
-            repo: Repository name
-            pr_number: Pull request number
-            installation_id: GitHub App installation ID
-        
-        Returns:
-            List[Dict]: List of changed files
-        """
-        url = f"{self.api_url}/repos/{owner}/{repo}/pulls/{pr_number}/files"
-        headers = self._get_headers(installation_id)
-        
-        # Handle pagination
-        all_files = []
-        page = 1
-        per_page = 100
-        
-        while True:
-            params = {"page": page, "per_page": per_page}
-            response = self.session.get(
-                url,
-                headers=headers,
-                params=params,
-                timeout=self.timeout,
-            )
-            response.raise_for_status()
-            
-            files = response.json()
-            if not files:
-                break
-            
-            all_files.extend(files)
-            page += 1
-            
-            # Safety limit
-            if page > 10:  # Max 1000 files
-                logger.warning(
-                    "PR has too many files, stopping pagination",
-                    extra={"owner": owner, "repo": repo, "pr_number": pr_number}
+
+    async def request(self, method, path, *, installation_id, repository_id, **kwargs):
+        for attempt in range(3 if method == "GET" else 1):
+            try:
+                token = await self.auth.get_installation_token(installation_id, self.api_url, repository_id)
+                response = await self.client.request(
+                    method,
+                    self.api_url + path,
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Accept": "application/vnd.github+json",
+                        "X-GitHub-Api-Version": "2022-11-28",
+                    },
+                    **kwargs,
                 )
+            except httpx.HTTPError:
+                if method == "GET" and attempt < 2:
+                    await asyncio.sleep(0.5 * 2**attempt)
+                    continue
+                raise GitHubError() from None
+            if response.is_success:
+                return response.json()
+            if method == "GET" and attempt < 2:
+                if response.status_code == 401:
+                    self.auth.clear(installation_id, repository_id)
+                    continue
+                if response.status_code in (429, 500, 502, 503, 504):
+                    try:
+                        delay = float(response.headers.get("Retry-After", 0.5 * 2**attempt))
+                    except ValueError:
+                        delay = 2
+                    if delay <= 10:
+                        await asyncio.sleep(max(0, delay))
+                        continue
+            raise GitHubError(response.status_code)
+        raise GitHubError()
+
+    @staticmethod
+    def repo_path(owner, repo):
+        return f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
+
+    async def get_pull_request(self, owner, repo, pr_number, **auth):
+        return await self.request("GET", self.repo_path(owner, repo) + f"/pulls/{pr_number}", **auth)
+
+    async def get_pull_request_files(self, owner, repo, pr_number, *, limit=100, **auth):
+        result = []
+        for page in range(1, (limit // 100) + 2):
+            batch = await self.request(
+                "GET",
+                self.repo_path(owner, repo) + f"/pulls/{pr_number}/files",
+                params={"page": page, "per_page": 100},
+                **auth,
+            )
+            result.extend(batch)
+            if len(result) >= limit or len(batch) < 100:
                 break
-        
-        return all_files
-    
-    def get_file_content(
-        self,
-        owner: str,
-        repo: str,
-        path: str,
-        ref: str,
-        installation_id: int,
-    ) -> Optional[str]:
-        """
-        Get file content from repository.
-        
-        Args:
-            owner: Repository owner
-            repo: Repository name
-            path: File path
-            ref: Git reference (branch, tag, or commit SHA)
-            installation_id: GitHub App installation ID
-        
-        Returns:
-            Optional[str]: File content (decoded), or None if not found
-        """
-        url = f"{self.api_url}/repos/{owner}/{repo}/contents/{path}"
-        headers = self._get_headers(installation_id)
-        params = {"ref": ref}
-        
+        return result[:limit]
+
+    async def get_file_content(self, owner, repo, path, ref, *, max_bytes=100000, **auth):
         try:
-            response = self.session.get(
-                url,
-                headers=headers,
-                params=params,
-                timeout=self.timeout,
+            data = await self.request(
+                "GET",
+                self.repo_path(owner, repo) + "/contents/" + quote(path, safe="/"),
+                params={"ref": ref},
+                **auth,
             )
-            response.raise_for_status()
-            
-            data = response.json()
-            
-            # Decode base64 content
-            import base64
-            content = base64.b64decode(data["content"]).decode("utf-8")
-            
-            return content
-            
-        except requests.exceptions.HTTPError as e:
-            if e.response.status_code == 404:
-                logger.debug(
-                    "File not found",
-                    extra={"path": path, "ref": ref}
-                )
+        except GitHubError as exc:
+            if exc.status == 404:
                 return None
             raise
-    
-    def create_review_comment(
-        self,
-        owner: str,
-        repo: str,
-        pr_number: int,
-        commit_id: str,
-        body: str,
-        path: str,
-        line: int,
-        installation_id: int,
-    ) -> Dict[str, Any]:
-        """
-        Create an inline review comment on a PR.
-        
-        Args:
-            owner: Repository owner
-            repo: Repository name
-            pr_number: Pull request number
-            commit_id: Commit SHA
-            body: Comment body
-            path: File path
-            line: Line number
-            installation_id: GitHub App installation ID
-        
-        Returns:
-            Dict: Created comment data
-        """
-        url = f"{self.api_url}/repos/{owner}/{repo}/pulls/{pr_number}/comments"
-        headers = self._get_headers(installation_id)
-        
-        payload = {
-            "body": body,
-            "commit_id": commit_id,
-            "path": path,
-            "line": line,
-        }
-        
-        response = self.session.post(
-            url,
-            headers=headers,
-            json=payload,
-            timeout=self.timeout,
-        )
-        response.raise_for_status()
-        
-        return response.json()
-    
-    def create_review(
-        self,
-        owner: str,
-        repo: str,
-        pr_number: int,
-        commit_id: str,
-        body: str,
-        event: str,
-        comments: Optional[List[Dict[str, Any]]] = None,
-        installation_id: int = None,
-    ) -> Dict[str, Any]:
-        """
-        Create a PR review.
-        
-        Args:
-            owner: Repository owner
-            repo: Repository name
-            pr_number: Pull request number
-            commit_id: Commit SHA
-            body: Review summary body
-            event: Review event (APPROVE, REQUEST_CHANGES, COMMENT)
-            comments: Optional list of inline comments
-            installation_id: GitHub App installation ID
-        
-        Returns:
-            Dict: Created review data
-        """
-        url = f"{self.api_url}/repos/{owner}/{repo}/pulls/{pr_number}/reviews"
-        headers = self._get_headers(installation_id)
-        
-        payload = {
-            "commit_id": commit_id,
-            "body": body,
-            "event": event,
-        }
-        
+        if (
+            not isinstance(data, dict)
+            or data.get("type") != "file"
+            or data.get("encoding") != "base64"
+            or data.get("size", max_bytes + 1) > max_bytes
+        ):
+            return None
+        try:
+            value = base64.b64decode(data["content"]).decode("utf-8")
+            return value if len(value.encode()) <= max_bytes else None
+        except (ValueError, KeyError, UnicodeError):
+            return None
+
+    async def create_review(self, owner, repo, pr_number, commit_id, body, event, comments=None, **auth):
+        payload = {"commit_id": commit_id, "body": body, "event": event}
         if comments:
             payload["comments"] = comments
-        
-        response = self.session.post(
-            url,
-            headers=headers,
-            json=payload,
-            timeout=self.timeout,
+        return await self.request(
+            "POST", self.repo_path(owner, repo) + f"/pulls/{pr_number}/reviews", json=payload, **auth
         )
-        response.raise_for_status()
-        
-        return response.json()
-    
-    def post_issue_comment(
-        self,
-        owner: str,
-        repo: str,
-        issue_number: int,
-        body: str,
-        installation_id: int,
-    ) -> Dict[str, Any]:
-        """
-        Post a comment on an issue or PR.
-        
-        Args:
-            owner: Repository owner
-            repo: Repository name
-            issue_number: Issue or PR number
-            body: Comment body
-            installation_id: GitHub App installation ID
-        
-        Returns:
-            Dict: Created comment data
-        """
-        url = f"{self.api_url}/repos/{owner}/{repo}/issues/{issue_number}/comments"
-        headers = self._get_headers(installation_id)
-        
-        payload = {"body": body}
-        
-        response = self.session.post(
-            url,
-            headers=headers,
-            json=payload,
-            timeout=self.timeout,
-        )
-        response.raise_for_status()
-        
-        return response.json()
-    
-    def get_compare(
-        self,
-        owner: str,
-        repo: str,
-        base: str,
-        head: str,
-        installation_id: int,
-    ) -> Dict[str, Any]:
-        """
-        Compare two commits.
-        
-        Args:
-            owner: Repository owner
-            repo: Repository name
-            base: Base commit SHA or ref
-            head: Head commit SHA or ref
-            installation_id: GitHub App installation ID
-        
-        Returns:
-            Dict: Comparison data including diff
-        """
-        url = f"{self.api_url}/repos/{owner}/{repo}/compare/{base}...{head}"
-        headers = self._get_headers(installation_id)
-        headers["Accept"] = "application/vnd.github.v3.diff"
-        
-        response = self.session.get(url, headers=headers, timeout=self.timeout)
-        response.raise_for_status()
-        
-        return {
-            "diff": response.text,
-            "base": base,
-            "head": head,
-        }
+
+    async def find_review(self, owner, repo, pr_number, marker, **auth):
+        # A random persisted review marker makes reconciliation independent of content or model.
+        for page in range(1, 21):
+            reviews = await self.request(
+                "GET",
+                self.repo_path(owner, repo) + f"/pulls/{pr_number}/reviews",
+                params={"page": page, "per_page": 100},
+                **auth,
+            )
+            for review in reviews:
+                if marker in (review.get("body") or "") and review.get("user", {}).get("type") == "Bot":
+                    return review
+            if len(reviews) < 100:
+                return None
+        raise GitHubError()

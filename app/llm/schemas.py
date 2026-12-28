@@ -1,24 +1,17 @@
-"""
-Structured schemas for LLM-based code review outputs.
-
-These Pydantic models define the expected structure of LLM responses,
-ensuring constrained, parseable outputs.
-"""
+"""Single validated review schema for both providers and application logic."""
 
 from enum import Enum
-from dataclasses import dataclass, field
-from typing import List, Optional, Dict, Any
+
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class ReviewRecommendation(str, Enum):
-    """Review recommendation types."""
     APPROVE = "APPROVE"
     REQUEST_CHANGES = "REQUEST_CHANGES"
     COMMENT = "COMMENT"
 
 
 class Category(str, Enum):
-    """Finding categories."""
     SECURITY = "Security"
     CODE_QUALITY = "Code Quality"
     PERFORMANCE = "Performance"
@@ -29,7 +22,6 @@ class Category(str, Enum):
 
 
 class Severity(str, Enum):
-    """Severity levels."""
     CRITICAL = "critical"
     HIGH = "high"
     MEDIUM = "medium"
@@ -37,124 +29,50 @@ class Severity(str, Enum):
     INFO = "info"
 
 
-@dataclass
-class ReviewComment:
-    """A comment in a review."""
-    body: str
-    line: Optional[int] = None
-    path: Optional[str] = None
+class Finding(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    category: Category
+    severity: Severity
+    title: str = Field(min_length=1, max_length=150)
+    description: str = Field(min_length=1, max_length=1200)
+    suggestion: str = Field(max_length=1200)
+    file_path: str = Field(min_length=1, max_length=1000)
+    line_number: int = Field(ge=1)
+    evidence: str = Field(min_length=1, max_length=500)
+    # Self-reported certainty is a hint, not verified confidence.
+    confidence: float = Field(ge=0, le=1)
 
 
-@dataclass
-class InlineComment:
-    """Inline comment on a specific line."""
+class InlineComment(BaseModel):
     file_path: str
-    line_number: int
+    line_number: int = Field(ge=1)
     suggestion: str
-    severity: str = "info"
+    severity: Severity
 
 
-@dataclass
-class Finding:
-    """A single finding in the review."""
-    category: str
-    severity: str
-    title: str
-    description: str
-    suggestion: Optional[str] = None
-    file_path: Optional[str] = None
-    line_number: Optional[int] = None
+class ReviewComment(BaseModel):
+    body: str
+    line: int | None = None
+    path: str | None = None
 
 
-@dataclass
-class CodeReview:
-    """Structured code review output."""
-    summary: str
-    risk_score: float
-    recommendation: ReviewRecommendation
-    findings: List[Finding] = field(default_factory=list)
-    inline_comments: List[InlineComment] = field(default_factory=list)
-    metrics: Optional[Dict[str, Any]] = None
-    
+class CodeReview(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    summary: str = Field(min_length=1, max_length=2000)
+    findings: list[Finding] = Field(max_length=50)
+    uncertain_areas: list[str] = Field(max_length=10)
+    # Policy, not the model, owns the final decision and risk.
+    risk_score: float = Field(default=0, ge=0, le=10)
+    recommendation: ReviewRecommendation = ReviewRecommendation.COMMENT
+
     def to_markdown(self) -> str:
-        """Convert review to markdown format for GitHub."""
-        lines = []
-        
-        # Header
-        lines.append("## PR Analysis Summary\n")
-        
-        # Risk Score with visual indicator
-        risk_label = self._get_risk_label(self.risk_score)
-        lines.append(f"**Risk Score:** {self.risk_score:.1f}/10 ({risk_label})")
-        lines.append(f"**Recommendation:** {self._format_recommendation()}\n")
-        
-        # Summary
-        lines.append("### Overview")
-        lines.append(self.summary)
-        lines.append("")
-        
-        # Findings by severity
-        if self.findings:
-            lines.append("### Findings\n")
-            findings_by_severity = self._group_findings_by_severity()
-            
-            for severity in ["critical", "high", "medium", "low", "info"]:
-                severity_findings = findings_by_severity.get(severity, [])
-                if severity_findings:
-                    lines.append(f"#### {severity.capitalize()}\n")
-                    
-                    for finding in severity_findings:
-                        lines.append(f"- [{finding.category}] {finding.title}")
-                        lines.append(f"  Description: {finding.description}")
-                        if finding.suggestion:
-                            lines.append(f"  Suggestion: {finding.suggestion}")
-                        if finding.file_path:
-                            lines.append(f"  Location: {finding.file_path}:{finding.line_number}")
-                        lines.append("")
-        else:
-            lines.append("### Findings\n")
-            lines.append("No issues detected.\n")
-        
-        # Metrics if available
-        if self.metrics:
-            lines.append("### Metrics\n")
-            for key, value in self.metrics.items():
-                lines.append(f"- {key}: {value}")
-            lines.append("")
-        
-        # Inline comments summary
-        if self.inline_comments:
-            lines.append(f"### Code Comments ({len(self.inline_comments)})\n")
-            lines.append(f"See inline comments on the changed files for detailed feedback.\n")
-        
-        # Footer
-        lines.append("---")
-        lines.append("Generated by PR Review Agent")
-        
-        return "\n".join(lines)
-    
-    def _get_risk_label(self, score: float) -> str:
-        if score < 2:
-            return "LOW"
-        elif score < 4:
-            return "MEDIUM"
-        elif score < 7:
-            return "HIGH"
-        else:
-            return "CRITICAL"
-    
-    def _format_recommendation(self) -> str:
-        if self.recommendation == ReviewRecommendation.APPROVE:
-            return "APPROVE"
-        elif self.recommendation == ReviewRecommendation.REQUEST_CHANGES:
-            return "REQUEST CHANGES"
-        else:
-            return "COMMENT"
-    
-    def _group_findings_by_severity(self) -> Dict[str, List[Finding]]:
-        grouped = {}
-        for finding in self.findings:
-            if finding.severity not in grouped:
-                grouped[finding.severity] = []
-            grouped[finding.severity].append(finding)
-        return grouped
+        from app.review.formatter import format_review_summary
+
+        return format_review_summary(self)
+
+
+class ModelReview(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    summary: str = Field(min_length=1, max_length=2000)
+    findings: list[Finding] = Field(max_length=50)
+    uncertain_areas: list[str] = Field(max_length=10)

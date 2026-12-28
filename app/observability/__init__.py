@@ -7,9 +7,9 @@ This module provides:
 - Error tracking and reporting
 """
 
-from app.observability.logging import setup_logging, get_logger, LogContext
+from app.observability.errors import ErrorTracker, capture_exception, get_error_tracker
+from app.observability.logging import LogContext, get_logger, setup_logging
 from app.observability.metrics import MetricsCollector, get_metrics_collector, record_metric
-from app.observability.errors import ErrorTracker, get_error_tracker, capture_exception
 
 __all__ = [
     "setup_logging",
