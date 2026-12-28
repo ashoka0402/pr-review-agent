@@ -18,3 +18,5 @@ logs/
 *.log
 bandit-report.json
 audit-report.json
+
+dist/

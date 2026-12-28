@@ -21,11 +21,17 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: pip install -r requirements-dev.txt
-      - run: ruff check app tests scripts
-      - run: ruff format --check app tests scripts
-      - run: bandit -r app -ll -ii
+      - run: ruff check app tests scripts skills
+      - run: ruff format --check app tests scripts skills
+      - run: bandit -r app skills -ll -ii
       - run: pip-audit -r requirements-s3.txt
       - run: python -m pytest -q --cov=app --cov-report=term-missing --cov-report=xml
+      - run: python scripts/package_agent_skill.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pr-review-agent-skill
+          path: dist/pr-review-agent-skill.zip
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
         with:

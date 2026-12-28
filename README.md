@@ -4,6 +4,23 @@ Evidence-first, event-driven GitHub App for reviewing pull requests. Combines de
 
 [Install the GitHub App](https://github.com/apps/pr-review-agent-007) (existing App deployment may require an upgrade to the new worker architecture).
 
+## Use as an agent skill
+
+The standalone [PR Review Agent skill](skills/pr-review-agent/SKILL.md) brings
+read-only, evidence-first PR review to compatible coding agents without the
+GitHub App server or separate model credentials. It supports local Git snapshots,
+Python static analysis when trusted analyzers are installed, diff-only review,
+and optional consent-based public advisory lookup via Agensi.
+
+Build the portable marketplace ZIP with:
+
+```bash
+python scripts/package_agent_skill.py
+```
+
+See [agent skill setup and Agensi submission](docs/agent-skill.md) for instructions,
+limitations and the submission checklist.
+
 ## Architecture
 
 ```mermaid
