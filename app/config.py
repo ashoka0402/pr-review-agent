@@ -26,6 +26,8 @@ class Settings(BaseSettings):
     LLM_MAX_CALLS: int = Field(3, ge=1, le=5)
     LLM_MAX_INPUT_TOKENS_PER_JOB: int = Field(180000, ge=4000)
     LLM_MAX_OUTPUT_TOKENS_PER_JOB: int = Field(12288, ge=512)
+    # The server's provider account may only pay for explicitly selected repositories.
+    SELF_HOSTED_REPOSITORY_IDS: list[int] = Field(default_factory=list)
     ALLOW_PRIVATE_REPOSITORIES: bool = False
     AUTO_APPROVE: bool = False
     ENABLE_LINTING: bool = True
@@ -92,6 +94,8 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_limits(self):
+        if any(repository_id <= 0 for repository_id in self.SELF_HOSTED_REPOSITORY_IDS):
+            raise ValueError("Self-hosted repository IDs must be positive")
         if self.S3_ENABLED and not self.S3_BUCKET_NAME:
             raise ValueError("S3_BUCKET_NAME is required when S3_ENABLED")
         if self.LLM_MAX_OUTPUT_TOKENS_PER_JOB < self.LLM_MAX_TOKENS:
@@ -101,6 +105,7 @@ class Settings(BaseSettings):
     def readiness(self) -> dict[str, bool]:
         key = self.OPENAI_API_KEY if self.LLM_PROVIDER == "openai" else self.ANTHROPIC_API_KEY
         return {
+            "self_host_repository_allowlist": bool(self.SELF_HOSTED_REPOSITORY_IDS),
             "github_app": bool(self.GITHUB_APP_ID),
             "github_key": bool(self.GITHUB_PRIVATE_KEY.get_secret_value()),
             "webhook_secret": bool(self.GITHUB_WEBHOOK_SECRET.get_secret_value()),

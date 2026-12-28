@@ -2,7 +2,23 @@
 
 Evidence-first, event-driven GitHub App for reviewing pull requests. Combines deterministic Python analysis, bounded LLM review, source-level verification, and a policy-controlled GitHub review.
 
-[Install the GitHub App](https://github.com/apps/pr-review-agent-007) (existing App deployment may require an upgrade to the new worker architecture).
+## Quick start: GitHub Action (recommended)
+
+Run reviews in your own repository using **your own OpenAI or Anthropic API key**.
+No developer-hosted backend, App install, or maintainer credentials required.
+
+1. Add an Actions repository secret named `PR_REVIEW_LLM_KEY`.
+2. Copy [the example workflow](examples/pr-review.yml) into
+   `.github/workflows/pr-review.yml` on your default branch; choose your model.
+3. Open or update a non-draft, same-repository PR.
+
+See the [BYOK GitHub Action guide](docs/github-action.md) for setup, cost and
+security limits. The Action never checks out or runs PR code.
+
+**Existing GitHub App:** Self-hosting is optional and requires an explicit
+repository-ID allowlist. Public installations should use the BYOK Action instead.
+The [App page](https://github.com/apps/pr-review-agent-007) does not supply a
+hosted BYOK service.
 
 ## Use as an agent skill
 
@@ -56,6 +72,7 @@ flowchart TD
 
 ### Safety defaults and limitations
 
+- **Hosted review is disabled by default.** Self-host operators must explicitly allowlist repository IDs. Use the BYOK Action or Agensi skill for public distribution.
 - **Human review is the default.** `AUTO_APPROVE=false`. Even if enabled, incomplete, low-confidence or unsupported analysis cannot approve. High-severity, high-confidence new Bandit diagnostics may request changes; these are reproducible scanner signals, not proof of exploitability.
 - Evidence matching verifies location and source excerpts, not semantic correctness. The evidence coverage score is a heuristic, not calibrated probability.
 - Private repositories are excluded by default. Enable them only after obtaining repository-owner consent and reviewing the model provider's retention/security policy. Redaction is best-effort, not a complete DLP boundary. Use an isolated service/account for private repositories.
@@ -67,7 +84,7 @@ flowchart TD
 - Base snapshots that cannot be matched to removed lines are treated as incomplete. Semantic repository-wide call-graph indexing, incremental LLM review across commits, automated trusted CI coverage-artifact ingestion, cross-language analyzers and calibrated confidence remain follow-up work. The standalone coverage parser is retained for future integration.
 - Metrics are aggregates, not a quality benchmark. LLM precision/recall and latency/cost improvements require evaluations on labeled real PRs.
 
-## Run locally
+## Self-host the GitHub App
 
 Python 3.11+ (CI uses 3.12):
 
@@ -76,7 +93,7 @@ python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
-# Configure the GitHub App and model credentials.
+# Configure your own GitHub App, model credentials, and repository ID allowlist.
 uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
@@ -93,7 +110,7 @@ For optional S3 archiving: `pip install -r requirements-s3.txt`. Configure `S3_E
 1. Set GitHub App repository permissions: **Contents: read**, **Pull requests: read/write**, **Metadata: read**.
 2. Subscribe to pull request events and set the HTTPS webhook URL to `/webhooks/github` on your gateway.
 3. Set a strong shared webhook secret and install the app on the intended repositories.
-4. Populate `GITHUB_APP_ID`, `GITHUB_PRIVATE_KEY` (PEM, literal \\n supported), `GITHUB_WEBHOOK_SECRET`, provider and model credentials.
+4. Populate `GITHUB_APP_ID`, `GITHUB_PRIVATE_KEY` (PEM, literal \\n supported), `GITHUB_WEBHOOK_SECRET`, provider and model credentials. Set `SELF_HOSTED_REPOSITORY_IDS=[123456789]` to the numeric IDs of repositories you agree to fund; the default empty list disables hosted reviews.
 5. Optional configuration check: `python -m scripts.bootstrap_github_app`.
 
 Do not commit .env, PEM files or provider credentials. Revoke and rotate any secrets that have previously appeared in console output.

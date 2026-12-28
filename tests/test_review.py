@@ -28,6 +28,7 @@ AUTH = dict(installation_id=1, repository_id=2)
 
 
 def cfg(tmp_path, **kwargs):
+    kwargs.setdefault("SELF_HOSTED_REPOSITORY_IDS", [2])
     return Settings(
         DATABASE_PATH=str(tmp_path / "review.db"),
         GITHUB_WEBHOOK_SECRET="unit-test-secret",
@@ -382,3 +383,19 @@ def test_redaction_and_policy(tmp_path):
     assert decide(settings, [], [], True, 1, False).value == "APPROVE"
     assert decide(settings, [], [], True, 1, True).value == "COMMENT"
     assert decide(settings, [], ["verified"], True, 1, False).value == "REQUEST_CHANGES"
+
+
+def test_hosted_app_no_default_shared_spend(tmp_path):
+    settings = cfg(tmp_path, SELF_HOSTED_REPOSITORY_IDS=[])
+    with TestClient(create_app(settings)) as client:
+        response = post(client, delivery())
+        assert response.status_code == 202
+        assert "not enabled" in response.json()["message"]
+    store = JobStore(settings.DATABASE_PATH)
+    assert not store.status_counts()
+    store.enqueue("old", DATA, 10, 10)
+    github = FakeGithub()
+    job = store.claim(30, 3)
+    asyncio.run(process_job(job, store, PRReviewer(settings, github, FakeModel()), settings, Archive()))
+    assert store.status_counts() == {"ignored": 1}
+    assert not github.posts and not github.lookups

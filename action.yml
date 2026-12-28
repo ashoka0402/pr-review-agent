@@ -1,0 +1,60 @@
+name: PR Review Agent
+description: Review PRs using your own LLM key and GitHub Actions runner; no external review server.
+inputs:
+  llm-provider:
+    description: "anthropic or openai"
+    required: true
+  llm-model:
+    description: Model ID available to your provider account.
+    required: true
+  llm-api-key:
+    description: Provider key supplied from your repository or organization Actions secret.
+    required: true
+  github-token:
+    description: Repository-scoped GitHub Actions token with contents read and pull-requests write.
+    required: true
+  allow-private:
+    description: Explicitly permit sending private repository diffs to the chosen model provider.
+    default: "false"
+  max-model-calls:
+    description: Maximum paid model calls per workflow run, from one to three.
+    default: "1"
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      with:
+        python-version: "3.12"
+    - name: Install trusted review engine
+      id: runtime
+      shell: bash
+      env:
+        ACTION_ROOT: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        cd "$ACTION_ROOT"
+        runtime="$(mktemp -d "$RUNNER_TEMP/pr-review-agent.XXXXXX")"
+        python -m venv "$runtime"
+        "$runtime/bin/python" -m pip install --disable-pip-version-check -r requirements.txt
+        printf 'python=%s\n' "$runtime/bin/python" >> "$GITHUB_OUTPUT"
+    - name: Review with repository owner's credentials
+      shell: bash
+      env:
+        ACTION_ROOT: ${{ github.action_path }}
+        ACTION_PYTHON: ${{ steps.runtime.outputs.python }}
+        REVIEW_LLM_PROVIDER: ${{ inputs.llm-provider }}
+        REVIEW_LLM_MODEL: ${{ inputs.llm-model }}
+        REVIEW_LLM_API_KEY: ${{ inputs.llm-api-key }}
+        REVIEW_GITHUB_TOKEN: ${{ inputs.github-token }}
+        REVIEW_ALLOW_PRIVATE: ${{ inputs.allow-private }}
+        REVIEW_MAX_MODEL_CALLS: ${{ inputs.max-model-calls }}
+        PYTHONNOUSERSITE: "1"
+        PYTHONPATH: ""
+      run: |
+        set -euo pipefail
+        cd "$ACTION_ROOT"
+        export PATH="$(dirname "$ACTION_PYTHON"):$PATH"
+        "$ACTION_PYTHON" -m app.action_review
+branding:
+  icon: check-circle
+  color: blue

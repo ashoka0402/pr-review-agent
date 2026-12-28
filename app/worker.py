@@ -32,6 +32,10 @@ async def process_job(job, store, reviewer, settings, archive):
         publication_started = True
 
     try:
+        # Also stop jobs queued before the allowlist was changed. Reconcile old writes only.
+        if not job.publish_started and job.repository_id not in settings.SELF_HOSTED_REPOSITORY_IDS:
+            await finish("ignored", error="repository_not_enabled")
+            return
         async with asyncio.timeout(settings.REVIEW_TIMEOUT_SECONDS):
             if job.publish_started:
                 auth = {"installation_id": job.installation_id, "repository_id": job.repository_id}
@@ -81,7 +85,7 @@ async def process_job(job, store, reviewer, settings, archive):
 async def run_worker(settings=default_settings):
     setup_logging(settings)
     if not all(settings.readiness().values()):
-        raise RuntimeError("Required GitHub or LLM configuration missing")
+        raise RuntimeError("Required GitHub, LLM configuration or self-hosted allowlist missing")
     store = await asyncio.to_thread(JobStore, settings.DATABASE_PATH)
     archive = S3Client(settings)
     stop = asyncio.Event()

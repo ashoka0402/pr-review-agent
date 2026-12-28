@@ -77,6 +77,8 @@ async def github_webhook(request: Request):
             head_sha=pr["head"]["sha"],
             base_sha=pr["base"]["sha"],
         ).model_dump()
+        if data["repository_id"] not in cfg.SELF_HOSTED_REPOSITORY_IDS:
+            return {"message": "Repository not enabled for self-hosted review; use the BYOK Action"}
     except (ValidationError, KeyError, TypeError, AttributeError):
         raise HTTPException(400, "Malformed pull request event") from None
     try:
